@@ -7,6 +7,14 @@ let micStream;              // browser microphone stream
 let db;                     // IndexedDB database connection
 let isDbReady = false;
 
+// ---- microphone visualizer (Web Audio API, no p5.sound needed) ----
+let audioCtx = null;        // audio context used only for analysing the mic level
+let analyser = null;
+let micSource = null;
+let freqData = null;
+const BAR_COUNT = 48;                         // bars around the microphone icon
+let barLevels = new Array(BAR_COUNT / 2 + 1).fill(0); // smoothed level per bar (mirrored left/right)
+
 let messages = [];          // stores database IDs
 let lastRecorded = -1;      // index in `messages` of the message just left
 let state = 'LEAVE';
@@ -65,7 +73,9 @@ function draw() {
   if (state === 'LEAVE') {
     drawMic(1, false);
   } else if (state === 'RECORDING') {
-    const pulse = 1 + 0.06 * sin(frameCount * 0.15);
+    const pulse = 1 + 0.03 * sin(frameCount * 0.15);
+    updateLevels();
+    drawVisualizer();      // drawn first so the mic sits on top
     drawMic(pulse, true);
   } else if (state === 'HEAR') {
     drawHeadphones(1, true);
@@ -124,9 +134,18 @@ function mousePressed() {
 }
 
 async function startRecording() {
+  barLevels.fill(0);
+
   if (DEMO_MODE) {
     state = 'RECORDING';
     return;
+  }
+
+  // Create the audio context right away, inside the click, so the browser allows it
+  try {
+    audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+  } catch (e) {
+    audioCtx = null;
   }
 
   try {
@@ -144,10 +163,12 @@ async function startRecording() {
       saveMessageToDB(audioBlob);
     };
 
+    startAnalyser(micStream);
     mediaRecorder.start();
     state = 'RECORDING';
   } catch (err) {
     console.error('Mic error:', err);
+    stopAnalyser();
     showNotice('Microphone access is needed (try opening in Present mode).');
   }
 }
@@ -159,6 +180,7 @@ function stopRecording() {
     return;
   }
   mediaRecorder.stop();
+  stopAnalyser();
   state = 'HEAR';
 }
 
@@ -215,6 +237,72 @@ function goToEnd() {
 function showNotice(msg) {
   notice = msg;
   noticeUntil = millis() + 4000;
+}
+
+// ------------------------------------------------------------------
+// MICROPHONE VISUALIZER
+// ------------------------------------------------------------------
+function startAnalyser(stream) {
+  if (!audioCtx) return;
+  try {
+    if (audioCtx.state === 'suspended') audioCtx.resume();
+    micSource = audioCtx.createMediaStreamSource(stream);
+    analyser = audioCtx.createAnalyser();
+    analyser.fftSize = 256;
+    analyser.smoothingTimeConstant = 0.7;
+    freqData = new Uint8Array(analyser.frequencyBinCount);
+    micSource.connect(analyser); // not connected to speakers, so no feedback
+  } catch (e) {
+    console.error('Visualizer unavailable:', e);
+    analyser = null;
+  }
+}
+
+function stopAnalyser() {
+  try {
+    if (micSource) micSource.disconnect();
+    if (audioCtx) audioCtx.close();
+  } catch (e) {}
+  micSource = null;
+  analyser = null;
+  audioCtx = null;
+}
+
+// Update the smoothed height of each bar from the live mic (or fake data in demo mode)
+function updateLevels() {
+  if (analyser) analyser.getByteFrequencyData(freqData);
+
+  for (let m = 0; m < barLevels.length; m++) {
+    let raw = 0;
+    if (DEMO_MODE) {
+      raw = noise(m * 0.3, frameCount * 0.05) * (0.4 + 0.6 * noise(frameCount * 0.02 + 100));
+    } else if (analyser) {
+      // use the lower-to-mid bins, where the human voice lives
+      const bin = floor(map(m, 0, barLevels.length - 1, 1, 40));
+      raw = constrain((freqData[bin] / 255) * 1.6, 0, 1);
+    }
+    barLevels[m] = lerp(barLevels[m], raw, 0.35);
+  }
+}
+
+// Bars radiate out from the microphone, mirrored left and right
+function drawVisualizer() {
+  const innerR = 125;
+  const maxLen = 50;
+  const minLen = 5; // small resting length so it always looks "live"
+
+  push();
+  stroke(ACCENT);
+  strokeWeight(7);
+  strokeCap(ROUND);
+  for (let i = 0; i < BAR_COUNT; i++) {
+    const m = min(i, BAR_COUNT - i);        // mirror around the vertical axis
+    const len = minLen + barLevels[m] * (maxLen - minLen);
+    const a = (TWO_PI * i) / BAR_COUNT - HALF_PI;
+    line(cos(a) * innerR, sin(a) * innerR,
+         cos(a) * (innerR + len), sin(a) * (innerR + len));
+  }
+  pop();
 }
 
 // ------------------------------------------------------------------
