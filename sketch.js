@@ -1,11 +1,41 @@
-// LEAVE A MESSAGE, HEAR A MESSAGE (with IndexedDB browser storage + Back button)
-// Works with any version of p5.js (no p5.sound required).
+const SUPABASE_URL = 'https://yehfwdmylegkkftmdeyv.supabase.co';
+const SUPABASE_ANON_KEY = 'sb_publishable_B5Ap-g1dXFSTi0ElxSN9nQ_LRkZM9Jf';
+let supabaseClient = null;
 
-let mediaRecorder;          // records mic audio directly into a Blob
-let audioChunks = [];       // temporary chunks while recording
-let micStream;              // browser microphone stream
-let db;                     // IndexedDB database connection
+(function bootstrap() {
+  const host = 'https://' + 'cdn.jsdelivr.net';
+  const p5Script = document.createElement('script');
+  p5Script.src = host + '/npm/p5@2.4.0/lib/p5.js';
+
+  const sbScript = document.createElement('script');
+  sbScript.src = host + '/npm/@supabase/supabase-js@2';
+
+  let loaded = 0;
+  function onScriptLoad() {
+    loaded++;
+    if (loaded === 2) {
+      supabaseClient = window.supabase.createClient(SUPABASE_URL, SUPABASE_ANON_KEY);
+      new p5(); // Starts p5.js now that both libraries and setup/draw are ready!
+    }
+  }
+
+  p5Script.onload = onScriptLoad;
+  sbScript.onload = onScriptLoad;
+  document.head.appendChild(p5Script);
+  document.head.appendChild(sbScript);
+})();
+
+let currentAudio = null;          // holds the active HTML5 Audio object
+let currentAudioDuration = 0;     // fallback duration from Supabase (in seconds)
+
+const BUCKET_NAME = 'voice-messages';
+const TABLE_NAME = 'messages';
+
+let mediaRecorder;
+let audioChunks = [];
+let micStream;
 let isDbReady = false;
+let recordStartTime = 0;
 
 // ---- microphone visualizer (Web Audio API, no p5.sound needed) ----
 let audioCtx = null;        // audio context used only for analysing the mic level
@@ -15,8 +45,8 @@ let freqData = null;
 const BAR_COUNT = 48;                         // bars around the microphone icon
 let barLevels = new Array(BAR_COUNT / 2 + 1).fill(0); // smoothed level per bar (mirrored left/right)
 
-let messages = [];          // stores database IDs
-let lastRecorded = -1;      // index in `messages` of the message just left
+let messages = [];          // stores message objects { id, audio_url }
+let lastRecordedId = null;  // UUID of the message just left
 let state = 'LEAVE';
 let endStart = 0;
 let demoPlayEnd = 0;
@@ -26,13 +56,15 @@ let noticeUntil = 0;
 const ICON_R = 110;
 const END_SCREEN_MS = 6000;
 
-// Set to false to use real microphone + IndexedDB storage
+// Set to false to use real microphone + Supabase storage
 const DEMO_MODE = false;
 const DEMO_PLAY_MS = 3000;
 
 const BG = '#f4efe4';
 const INK = '#2b2b2b';
 const ACCENT = '#f2b134';
+
+
 
 function getCanvasSize() {
   const holder = document.getElementById('sketch-holder');
@@ -54,13 +86,14 @@ function setup() {
   const cnv = createCanvas(w, h);
   if (document.getElementById('sketch-holder')) cnv.parent('sketch-holder');
 
+  textFont('Georgia');
+  textAlign(CENTER, CENTER);
+
   if (!DEMO_MODE) {
     initDatabase();
   }
-
-  textFont('Georgia');
-  textAlign(CENTER, CENTER);
 }
+
 
 function draw() {
   background(BG);
@@ -157,14 +190,16 @@ async function startRecording() {
       if (event.data.size > 0) audioChunks.push(event.data);
     };
 
-    mediaRecorder.onstop = () => {
+    mediaRecorder.onstop = async () => {
+      const durationSec = Math.max(1, Math.round((millis() - recordStartTime) / 1000));
       const audioBlob = new Blob(audioChunks, { type: mediaRecorder.mimeType });
       micStream.getTracks().forEach((track) => track.stop());
-      saveMessageToDB(audioBlob);
+      await saveMessageToSupabase(audioBlob, durationSec);
     };
 
     startAnalyser(micStream);
     mediaRecorder.start();
+    recordStartTime = millis();
     state = 'RECORDING';
   } catch (err) {
     console.error('Mic error:', err);
@@ -184,50 +219,72 @@ function stopRecording() {
   state = 'HEAR';
 }
 
-function playRandomMessage() {
+async function playRandomMessage() {
   if (DEMO_MODE) {
     demoPlayEnd = millis() + DEMO_PLAY_MS;
+    currentAudioDuration = DEMO_PLAY_MS / 1000;
     state = 'PLAYING';
     return;
   }
 
-  const options = [];
-  for (let i = 0; i < messages.length; i++) {
-    if (i !== lastRecorded) options.push(i);
-  }
+  // 1. Create the Audio object IMMEDIATELY inside the click so the browser never blocks it
+  const audio = new Audio();
+  currentAudio = audio;
+
+  // 2. Fetch active messages from Supabase
+  const { data } = await supabaseClient
+    .from(TABLE_NAME)
+    .select('id, audio_url, duration_seconds')
+    .eq('is_active', true);
+
+  if (data) messages = data;
+
+  const options = messages.filter((msg) => msg.id !== lastRecordedId && msg.audio_url);
 
   if (options.length === 0) {
+    currentAudio = null;
     showNotice("You're the first one here! Your message is waiting for the next person.");
     state = 'LEAVE';
     return;
   }
 
-  const pickIndex = random(options);
-  const dbId = messages[pickIndex];
-  state = 'PLAYING';
+  // Helper to try playing a message, and automatically try another if one is broken/404
+  function tryPlayFrom(remainingOptions) {
+    if (remainingOptions.length === 0) {
+      currentAudio = null;
+      showNotice('No playable messages available yet.');
+      state = 'LEAVE';
+      return;
+    }
 
-  getMessageFromDB(dbId, (audioBlob) => {
-    const tempUrl = URL.createObjectURL(audioBlob);
-    const audio = new Audio(tempUrl);
+    const picked = random(remainingOptions);
+    currentAudioDuration = picked.duration_seconds || 0;
+    state = 'PLAYING';
+
+    audio.src = picked.audio_url;
 
     audio.onended = () => {
-      URL.revokeObjectURL(tempUrl);
+      currentAudio = null;
       goToEnd();
     };
 
     audio.onerror = () => {
-      URL.revokeObjectURL(tempUrl);
-      showNotice('Could not play that message.');
-      goToEnd();
+      console.warn('Skipping broken audio file:', picked.audio_url);
+      const nextOptions = remainingOptions.filter((m) => m.id !== picked.id);
+      tryPlayFrom(nextOptions);
     };
 
     audio.play().catch((err) => {
-      console.error('Playback error:', err);
-      showNotice('Playback blocked by browser.');
-      goToEnd();
+      console.warn('Playback issue, trying next:', err);
+      const nextOptions = remainingOptions.filter((m) => m.id !== picked.id);
+      tryPlayFrom(nextOptions);
     });
-  });
+  }
+
+  tryPlayFrom(options);
 }
+
+
 
 function goToEnd() {
   endStart = millis();
@@ -285,6 +342,7 @@ function updateLevels() {
   }
 }
 
+
 // Bars radiate out from the microphone, mirrored left and right
 function drawVisualizer() {
   const innerR = 125;
@@ -308,54 +366,61 @@ function drawVisualizer() {
 // ------------------------------------------------------------------
 // INDEXEDDB STORAGE HELPERS
 // ------------------------------------------------------------------
-function initDatabase() {
-  const request = indexedDB.open('PositiveMessagesDB', 1);
+async function initDatabase() {
+  const { data, error } = await supabaseClient
+    .from(TABLE_NAME)
+    .select('id, audio_url')
+    .eq('is_active', true);
 
-  request.onupgradeneeded = (event) => {
-    const database = event.target.result;
-    if (!database.objectStoreNames.contains('recordings')) {
-      database.createObjectStore('recordings', { autoIncrement: true });
+  if (error) {
+    console.error('Supabase load error:', error);
+    showNotice('Could not connect to database.');
+    return;
+  }
+
+  messages = data || [];
+  isDbReady = true;
+}
+
+
+async function saveMessageToSupabase(audioBlob, durationSec) {
+  showNotice('Saving your message...');
+
+  const ext = audioBlob.type.includes('mp4') ? 'mp4' : 'webm';
+  const fileName = `msg_${Date.now()}_${Math.floor(random(10000))}.${ext}`
+
+  const { error: uploadError } = await supabaseClient.storage.from(BUCKET_NAME).upload(fileName, audioBlob, {
+    contentType: audioBlob.type || 'audio/webm'
+  });
+    
+  if (uploadError) {
+    console.error('Storage upload error', uploadError);
+    showNotice('Failed to upload audio.');
+    return;
+  }
+
+  const {data: urlData } = supabaseClient.storage.from(BUCKET_NAME).getPublicUrl(fileName);
+  const publicAudioUrl = urlData.publicUrl;
+
+  const { data, error: dbError } = await supabaseClient.from(TABLE_NAME).insert([
+    {
+      audio_url: publicAudioUrl,
+      duration_seconds: durationSec,
+      is_active: true
     }
-  };
+  ])
+  .select()
+  .single();
 
-  request.onsuccess = (event) => {
-    db = event.target.result;
-    const tx = db.transaction('recordings', 'readonly');
-    const store = tx.objectStore('recordings');
-    const keysRequest = store.getAllKeys();
+  if (dbError) {
+    console.error('Database insert error:', dbError);
+    showNotice('Failed to save message record.');
+    return;
+  }
 
-    keysRequest.onsuccess = () => {
-      messages = keysRequest.result;
-      isDbReady = true;
-    };
-  };
-
-  request.onerror = (event) => {
-    console.error('IndexedDB error:', event.target.error);
-    showNotice('Database blocked—try opening in Present / Fullscreen mode!');
-  };
-}
-
-function saveMessageToDB(audioBlob) {
-  const tx = db.transaction('recordings', 'readwrite');
-  const store = tx.objectStore('recordings');
-  const addRequest = store.add(audioBlob);
-
-  addRequest.onsuccess = (event) => {
-    const newId = event.target.result;
-    messages.push(newId);
-    lastRecorded = messages.length - 1;
-  };
-}
-
-function getMessageFromDB(id, callback) {
-  const tx = db.transaction('recordings', 'readonly');
-  const store = tx.objectStore('recordings');
-  const getRequest = store.get(id);
-
-  getRequest.onsuccess = () => {
-    if (getRequest.result) callback(getRequest.result);
-  };
+  messages.push(data);
+  lastRecordedId = data.id;
+  notice = '';
 }
 
 // ------------------------------------------------------------------
@@ -393,6 +458,51 @@ function drawHeadphones(s, lit) {
   rect(-125, 0, 50, 85, 22);
   rect(75, 0, 50, 85, 22);
   drawingContext.shadowBlur = 0;
+}
+function formatTime(sec) {
+  if (!isFinite(sec) || sec < 0) sec = 0;
+  const mins = floor(sec / 60);
+  const secs = floor(sec % 60);
+  return `${mins}:${nf(secs, 2)}`;
+}
+
+function drawPlaybackTimeline(x, y) {
+  let elapsed = 0;
+  let total = currentAudioDuration;
+
+  if (DEMO_MODE) {
+    elapsed = constrain((DEMO_PLAY_MS - (demoPlayEnd - millis())) / 1000, 0, total);
+  } else if (currentAudio) {
+    elapsed = currentAudio.currentTime || 0;
+    if (isFinite(currentAudio.duration) && currentAudio.duration > 0) {
+      total = currentAudio.duration;
+    }
+  }
+
+  const progress = total > 0 ? constrain(elapsed / total, 0, 1) : 0;
+  const barW = 240;
+  const barH = 8;
+
+  push();
+  // Background track
+  rectMode(CENTER);
+  noStroke();
+  fill(43, 43, 43, 40);
+  rect(x, y, barW, barH, barH / 2);
+
+  // Filled gold progress bar
+  rectMode(CORNER);
+  fill(ACCENT);
+  const fillW = max(barH, barW * progress);
+  if (progress > 0) {
+    rect(x - barW / 2, y - barH / 2, fillW, barH, barH / 2);
+  }
+
+  // Time labels (e.g. "0:03 / 0:10")
+  fill(120);
+  textSize(16);
+  text(`${formatTime(elapsed)} / ${formatTime(total)}`, x, y + 26);
+  pop();
 }
 
 function drawPrompt(x, y) {
@@ -432,6 +542,10 @@ function drawPrompt(x, y) {
   if (state === 'PLAYING') label = 'listening...';
   text(label, x, y);
 
+  if (state === 'PLAYING') {
+    drawPlaybackTimeline(x, y + 48);
+  }
+
   if (millis() < noticeUntil) {
     textSize(20);
     fill(120);
@@ -442,4 +556,10 @@ function drawPrompt(x, y) {
 function windowResized() {
   const [w, h] = getCanvasSize();
   resizeCanvas(w, h);
+}
+
+function getCanvasSize() {
+  const holder = document.getElementById('sketch-holder');
+  if (holder) return [holder.clientWidth, holder.clientHeight];
+  return [windowWidth, windowHeight];
 }
